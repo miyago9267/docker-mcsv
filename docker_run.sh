@@ -2,7 +2,7 @@
 user="user"
 name="mcsv"
 port="25565"
-java_version="21-slim-bullseye"
+java_version="21-jre-jammy"
 
 docker build \
     --build-arg JAVA_VERSION=$java_version \

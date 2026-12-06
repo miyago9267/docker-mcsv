@@ -1,5 +1,5 @@
-ARG JAVA_VERSION="17-slim-bullseye"
-FROM openjdk:${JAVA_VERSION}
+ARG JAVA_VERSION="21-jre-jammy"
+FROM eclipse-temurin:${JAVA_VERSION}
 
 WORKDIR /app
 
