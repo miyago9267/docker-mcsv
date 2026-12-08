@@ -6,6 +6,7 @@ cd /d "%~dp0"
 if not exist ".env" (
     copy /y ".env.example" ".env" >nul
     echo Created .env from .env.example. Edit it first: EULA, MC_VERSION, LOADER ...
+    exit /b 0
 )
 
 if "%~1"=="up" (

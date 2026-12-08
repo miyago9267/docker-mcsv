@@ -11,6 +11,7 @@ export UID GID
 if [ ! -f .env ]; then
     cp .env.example .env
     echo "已建立 .env（從 .env.example 複製），請先編輯後再執行：EULA、MC_VERSION、LOADER ..." >&2
+    exit 0
 fi
 
 # 資料夾要先由自己建立，否則 Docker 會以 root 建立，容器內的非 root 使用者就無法寫入
