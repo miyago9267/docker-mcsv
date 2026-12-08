@@ -10,7 +10,11 @@ if not exist ".env" (
 )
 
 if "%~1"=="up" (
-    docker compose up -d --build
+    docker compose up -d
+) else if "%~1"=="build" (
+    docker compose build
+) else if "%~1"=="pull" (
+    docker compose pull
 ) else if "%~1"=="down" (
     docker compose down
 ) else if "%~1"=="restart" (
@@ -22,8 +26,10 @@ if "%~1"=="up" (
     docker compose attach --sig-proxy=false mc
 ) else if "%~1"=="status" (
     docker compose ps
+) else if "%~1"=="cmd" (
+    for /f "tokens=1*" %%a in ("%*") do docker compose exec -T mc mcsv-cmd %%b
 ) else (
-    echo Usage: %~nx0 ^<up^|down^|restart^|logs^|console^|status^>
+    echo Usage: %~nx0 ^<up^|build^|pull^|down^|restart^|logs^|console^|cmd ...^|status^>
     exit /b 1
 )
 endlocal

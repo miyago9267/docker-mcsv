@@ -18,8 +18,11 @@ COPY --from=java25 /opt/java/openjdk /opt/java/25
 
 COPY defaults/ /opt/mcsv/defaults/
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod 0755 /usr/local/bin/entrypoint.sh && mkdir -p /data && chmod 0777 /data
+COPY bin/mcsv-cmd bin/mcsv-health /usr/local/bin/
+RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/mcsv-cmd /usr/local/bin/mcsv-health \
+    && mkdir -p /data && chmod 0777 /data
 
 WORKDIR /data
 EXPOSE 25565
+HEALTHCHECK --interval=30s --timeout=10s --start-period=10m --retries=3 CMD ["mcsv-health"]
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]

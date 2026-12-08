@@ -1,28 +1,48 @@
+# 參考用 compose：把需要的變數直接改在下面就能用，不需要 .env、不需要 mcsv.sh。
+# （有 .env 的話，${VAR:-預設值} 會被它覆蓋；mcsv.sh 就是靠這個。）
 name: ${COMPOSE_PROJECT_NAME:-mcsv}
 
 services:
   mc:
+    # 預設拉 GHCR 預建 image；想自己 build：docker compose build（或 ./mcsv.sh build）
+    image: ${IMAGE_NAME:-ghcr.io/miyago9267/docker-mcsv:latest}
     build:
       context: .
-    image: ${IMAGE_NAME:-mcsv:latest}
+    pull_policy: missing
     container_name: ${CONTAINER_NAME:-mcsv}
     restart: unless-stopped
-    user: "${UID:-1000}:${GID:-1000}"
-    stdin_open: true
+    stdin_open: true # docker compose attach mc 要用
     tty: true
     stop_grace_period: 120s
     ports:
       - "${PORT:-25565}:25565"
     volumes:
       - ${DATA_DIR:-./data}:/data
+    # .env 裡的 PROP_* 會原樣傳進容器（寫進 server.properties）。沒有 .env 就忽略
+    env_file:
+      - path: .env
+        required: false
     environment:
-      EULA: ${EULA:-false}
-      MC_VERSION: ${MC_VERSION:-}
-      LOADER: ${LOADER:-}
-      LOADER_VERSION: ${LOADER_VERSION:-}
-      MODPACK: ${MODPACK:-}
-      MEMORY: ${MEMORY:-}
-      JVM_OPTS: ${JVM_OPTS:-}
-      JAVA_VERSION: ${JAVA_VERSION:-}
-      CUSTOM_LAUNCH: ${CUSTOM_LAUNCH:-}
-      FORCE_REINSTALL: ${FORCE_REINSTALL:-false}
+      EULA: "${EULA:-false}" # 改成 "true" 代表你同意 https://aka.ms/MinecraftEULA
+      MC_VERSION: "${MC_VERSION:-latest}" # latest | latest-snapshot | 1.21.4 ...
+      LOADER: "${LOADER:-vanilla}" # vanilla | forge | neoforge | fabric | quilt | paper | purpur
+      MEMORY: "${MEMORY:-4G}" # 同時設 -Xms 與 -Xmx
+      # LOADER_VERSION: "latest" # latest | recommended | 精確版本（paper / purpur 填 build 編號）
+      # MODPACK: "" # /data 底下的路徑或 URL（.mrpack 或 CurseForge server pack zip）
+      # JVM_OPTS: "" # 額外 JVM 參數
+      # JAVA_VERSION: "" # 強制指定 Java 大版本（8 / 17 / 21 / 25）
+      # CUSTOM_LAUNCH: "" # 自訂啟動指令
+      # FORCE_REINSTALL: "false" # true = 忽略安裝標記重裝一次
+      # ENABLE_RCON: "true" # false = 不管 RCON（mcsv-cmd 就不能用）
+      UID: "${UID:-1000}" # /data 的擁有者與 server 的執行身分（預設 1000:1000）
+      GID: "${GID:-1000}"
+      # server.properties：PROP_ 開頭，規則見 README
+      # PROP_MOTD: "我的伺服器"
+      # PROP_DIFFICULTY: "hard"
+      # PROP_MAX_PLAYERS: "20"
+    healthcheck:
+      test: ["CMD", "mcsv-health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10m

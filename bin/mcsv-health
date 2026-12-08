@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# mcsv-health：Docker healthcheck。對 server 送 legacy Server List Ping（0xFE 0x01），
+# 回應第一個 byte 是 0xFF 就算健康。新舊版本的 Minecraft server 都吃這個封包。
+set -u
+export LC_ALL=C
+
+if [ -z "${MCSV_HEALTH_INNER:-}" ]; then
+    MCSV_HEALTH_INNER=1 exec timeout 8 "${BASH_SOURCE[0]}" "$@"
+fi
+
+port=$(sed -n 's/^server-port=//p' /data/server.properties 2>/dev/null | tail -n1)
+port=${port:-25565}
+exec 3<>"/dev/tcp/127.0.0.1/$port" || exit 1
+printf '\xfe\x01' >&3
+b=$(dd bs=1 count=1 <&3 2>/dev/null | od -An -v -tx1)
+[ "${b//[[:space:]]/}" = ff ]

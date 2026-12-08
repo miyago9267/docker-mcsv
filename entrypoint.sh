@@ -12,7 +12,27 @@ UA="mcsv-launcher (docker)"
 log() { echo "[mcsv] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
-[ -w "$DATA" ] || die "$DATA is not writable by uid $(id -u). chown the host data dir to that uid:gid (or set UID/GID in .env)."
+# 以 root 啟動時：建立並修正 /data 的擁有者，再降權成 UID:GID（預設 1000:1000）重新執行自己。
+# 用 exec 取代 shell，最後的 java 就是 PID 1，SIGTERM 能直接送到 JVM。
+# compose 有設 user: 的話一開始就不是 root，這段整個跳過。
+if [ "$(id -u)" = 0 ]; then
+    RUN_UID=$(printenv UID || true)
+    RUN_UID=${RUN_UID:-1000}
+    RUN_GID=${GID:-1000}
+    [[ $RUN_UID =~ ^[0-9]+$ && $RUN_GID =~ ^[0-9]+$ ]] || die "UID / GID must be numbers (got UID=$RUN_UID GID=$RUN_GID)"
+    if [ "$RUN_UID" != 0 ]; then
+        mkdir -p "$DATA"
+        # 目錄擁有者不對、或第一次啟動（沒有 .mcsv）才遞迴 chown；平常只修正 root 擁有的檔案，大世界不會每次都慢
+        if [ "$(stat -c %u:%g "$DATA")" != "$RUN_UID:$RUN_GID" ] || [ ! -d "$DATA/.mcsv" ]; then
+            chown -R "$RUN_UID:$RUN_GID" "$DATA"
+        else
+            find "$DATA" -xdev -uid 0 -exec chown -h "$RUN_UID:$RUN_GID" {} +
+        fi
+        exec setpriv --reuid="$RUN_UID" --regid="$RUN_GID" --clear-groups -- "$0" "$@"
+    fi
+fi
+
+[ -w "$DATA" ] || die "$DATA is not writable by uid $(id -u). chown the host data dir to that uid:gid, or run the container as root (no user:) and set UID/GID."
 export HOME=$STATE/home
 mkdir -p "$STATE" "$HOME" "$STATE/cache"
 cd "$DATA"
@@ -137,6 +157,33 @@ neoforge_resolve() { # mc lv_req
     echo "$v"
 }
 
+# Paper：fill.papermc.io v3。build 優先選 STABLE channel，沒有才退而求其次
+paper_resolve() { # mc lv_req
+    local mc=$1 req=$2 builds v=""
+    case "$req" in
+        latest | recommended | "")
+            builds=$(curl -fsSL --retry 3 -A "$UA" "https://fill.papermc.io/v3/projects/paper/versions/$mc/builds" 2>/dev/null) || return 1
+            v=$(jq -r '([.[] | select(.channel=="STABLE") | .id] | max) // ([.[].id] | max) // empty' <<<"$builds" 2>/dev/null) || return 1
+            ;;
+        *) v=$req ;;
+    esac
+    [ -n "$v" ] || return 1
+    echo "$v"
+}
+
+# Purpur：api.purpurmc.org。build 編號就是 Jenkins build number
+purpur_resolve() { # mc lv_req
+    local mc=$1 req=$2 v=""
+    case "$req" in
+        latest | recommended | "")
+            v=$(curl -fsSL --retry 3 -A "$UA" "https://api.purpurmc.org/v2/purpur/$mc" 2>/dev/null | jq -r '.builds.latest // empty') || return 1
+            ;;
+        *) v=$req ;;
+    esac
+    [ -n "$v" ] || return 1
+    echo "$v"
+}
+
 FABRIC_GAMES=""
 QUILT_GAMES=""
 
@@ -158,7 +205,7 @@ resolve_mc() { # mc_req loader lv_req
                     [ -n "$QUILT_GAMES" ] || QUILT_GAMES=$(jget https://meta.quiltmc.org/v3/versions/game)
                     jq -r '[.[] | select(.stable)][0].version' <<<"$QUILT_GAMES"
                     ;;
-                forge | neoforge)
+                forge | neoforge | paper | purpur)
                     for id in $(release_ids); do
                         if "${loader}_resolve" "$id" "$lvreq" >/dev/null 2>&1; then
                             echo "$id"
@@ -206,6 +253,28 @@ install_quilt() { # mc lv java
     log "running quilt installer (mc $1, loader $2)"
     "$(java_bin "$3")" -jar "$jar" install server "$1" "$2" --download-server --install-dir="$DATA" \
         >"$STATE/installer.log" 2>&1 || { tail -n 40 "$STATE/installer.log" >&2; die "quilt installer failed"; }
+}
+
+install_paper() { # mc build
+    local bj url sha
+    bj=$(jget "https://fill.papermc.io/v3/projects/paper/versions/$1/builds/$2")
+    url=$(jq -r '.downloads["server:default"].url // empty' <<<"$bj")
+    sha=$(jq -r '.downloads["server:default"].checksums.sha256 // empty' <<<"$bj")
+    [ -n "$url" ] && [ -n "$sha" ] || die "Paper $1 build $2 not found"
+    log "downloading Paper $1 build $2"
+    fetch "$url" "$DATA/server.jar.tmp"
+    check_hash "$DATA/server.jar.tmp" sha256 "$sha" || die "sha256 mismatch for Paper server.jar"
+    mv "$DATA/server.jar.tmp" "$DATA/server.jar"
+}
+
+install_purpur() { # mc build
+    local md5
+    md5=$(jget "https://api.purpurmc.org/v2/purpur/$1/$2" | jq -r '.md5 // empty')
+    [ -n "$md5" ] || die "Purpur $1 build $2 not found"
+    log "downloading Purpur $1 build $2"
+    fetch "https://api.purpurmc.org/v2/purpur/$1/$2/download" "$DATA/server.jar.tmp"
+    check_hash "$DATA/server.jar.tmp" md5 "$md5" || die "md5 mismatch for Purpur server.jar"
+    mv "$DATA/server.jar.tmp" "$DATA/server.jar"
 }
 
 # forge / neoforge 共用：下載 installer、執行 --installServer
@@ -368,6 +437,12 @@ prepare_pack() {
             PACK_ROOT=$(find "$PACK_ROOT" -mindepth 1 -maxdepth 1)
         fi
         detect_cf_pack "$PACK_ROOT"
+        # CurseForge「client」整合包：manifest.json 只列 projectID/fileID，沒有任何 jar 可以啟動
+        if [ -f "$PACK_ROOT/manifest.json" ] \
+            && jq -e '(.files // []) | length > 0 and all(.[]; has("projectID") and has("fileID"))' "$PACK_ROOT/manifest.json" >/dev/null 2>&1 \
+            && [ -z "$(find "$STAGE/x" -type f -iname '*.jar' -print -quit)" ]; then
+            die "這是 CurseForge 的 client 整合包（manifest.json 只列出 projectID/fileID，沒有 server 或 mod 檔案），無法直接開服。請到該整合包的 CurseForge 專案頁，Files → 點進該版本 → Server Packs 下載「Server Pack」zip，再把 MODPACK 指向它。Prism Launcher 也有同樣限制（它是 client 啟動器，一樣需要 pack 作者提供 Server Pack）。"
+        fi
     fi
     log "modpack type=$PACK_KIND mc=${PACK_MC:-?} loader=${PACK_LOADER:-?} loader_version=${PACK_LV:-?}"
 }
@@ -417,6 +492,92 @@ apply_cf_pack() {
     apply_tree "$PACK_ROOT"
 }
 
+# ---------------------------------------------------------------- server.properties
+
+# 把任意字串轉成 .properties 的 value 寫法：\ : = 與控制字元加跳脫，換行寫成 \n，
+# 非 ASCII 一律寫成 \uXXXX（舊版 Minecraft 以 ISO-8859-1 讀檔，只有 \u 在所有版本都對）
+prop_escape() { # value -> stdout
+    local LC_ALL=C.UTF-8 s=$1 out="" ch cp i
+    for ((i = 0; i < ${#s}; i++)); do
+        ch=${s:i:1}
+        case "$ch" in
+            \\) out+="\\\\" ;;
+            ':') out+='\:' ;;
+            '=') out+='\=' ;;
+            $'\n') out+='\n' ;;
+            $'\r') out+='\r' ;;
+            $'\t') out+='\t' ;;
+            ' ') if [ "$i" = 0 ]; then out+='\ '; else out+=' '; fi ;;
+            *)
+                printf -v cp '%d' "'$ch"
+                if [ "$cp" -lt 32 ] || [ "$cp" -gt 126 ]; then
+                    if [ "$cp" -gt 65535 ]; then # 補充平面：拆成 surrogate pair
+                        cp=$((cp - 65536))
+                        printf -v ch '\\u%04x\\u%04x' $((55296 + (cp >> 10))) $((56320 + (cp & 1023)))
+                    else
+                        printf -v ch '\\u%04x' "$cp"
+                    fi
+                fi
+                out+=$ch
+                ;;
+        esac
+    done
+    printf '%s' "$out"
+}
+
+# 只改指定的 key：已存在就原地取代，不存在就附加在檔尾；其他行完全不動
+prop_set() { # key raw_value
+    local f=$DATA/server.properties tmp=$STATE/server.properties.tmp esc
+    esc=$(prop_escape "$2")
+    PK="$1=" PV=$esc awk 'BEGIN { k = ENVIRON["PK"]; v = ENVIRON["PV"]; n = length(k) }
+        substr($0, 1, n) == k { if (!done) { print k v; done = 1 } next }
+        { print }
+        END { if (!done) print k v }' "$f" >"$tmp"
+    cat "$tmp" >"$f"
+    rm -f "$tmp"
+}
+
+prop_get() { # key -> 簡單反跳脫後的值（只處理 \x 形式，夠 rcon port / password 用）
+    PK="$1=" awk 'BEGIN { k = ENVIRON["PK"]; n = length(k) } substr($0, 1, n) == k { print substr($0, n + 1); exit }' \
+        "$DATA/server.properties" | sed 's/\\\(.\)/\1/g'
+}
+
+# PROP_* 環境變數 -> server.properties：去掉 PROP_、轉小寫、"__" -> "."、"_" -> "-"
+apply_prop_env() {
+    local name key val
+    while IFS= read -r name; do
+        key=${name#PROP_}
+        key=${key,,}
+        key=${key//__/$'\001'}
+        key=${key//_/-}
+        key=${key//$'\001'/.}
+        if [[ ! $key =~ ^[a-z0-9][a-z0-9.-]*$ ]]; then
+            log "WARN: ignoring $name (invalid property name '$key')"
+            continue
+        fi
+        val=${!name}
+        prop_set "$key" "$val"
+        log "server.properties: $key set from $name"
+    done < <(compgen -e | grep '^PROP_' | sort || true)
+}
+
+# RCON：給 mcsv-cmd 用。只聽容器內部（compose 不 publish rcon port）。密碼優先序：
+# PROP_RCON__PASSWORD > server.properties 現有值 > 隨機產生。最後都寫到 /data/.mcsv/rcon.password
+setup_rcon() {
+    local pw port
+    [ -n "${PROP_ENABLE__RCON+x}" ] || prop_set enable-rcon true
+    port=$(prop_get rcon.port)
+    [ -n "$port" ] || prop_set rcon.port 25575
+    pw=$(prop_get rcon.password)
+    if [ -z "$pw" ]; then
+        pw=$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)
+        prop_set rcon.password "$pw"
+        log "RCON: generated a random password (stored in $STATE/rcon.password)"
+    fi
+    (umask 077 && printf '%s\n' "$pw" >"$STATE/rcon.password")
+    chmod 600 "$STATE/rcon.password"
+}
+
 # ---------------------------------------------------------------- main
 
 : "${EULA:=false}"
@@ -429,12 +590,13 @@ apply_cf_pack() {
 : "${JAVA_VERSION:=}"
 : "${CUSTOM_LAUNCH:=}"
 : "${FORCE_REINSTALL:=false}"
+: "${ENABLE_RCON:=true}"
 
 [ "${EULA,,}" = true ] || die "EULA is not accepted. Set EULA=true (https://aka.ms/MinecraftEULA)."
 LOADER=${LOADER,,}
 case "$LOADER" in
-    "" | vanilla | forge | neoforge | fabric | quilt) ;;
-    *) die "unsupported LOADER '$LOADER' (vanilla|forge|neoforge|fabric|quilt)" ;;
+    "" | vanilla | forge | neoforge | fabric | quilt | paper | purpur) ;;
+    *) die "unsupported LOADER '$LOADER' (vanilla|forge|neoforge|fabric|quilt|paper|purpur)" ;;
 esac
 
 # modpack 的識別：本機檔用 sha256，URL 直接用 URL 字串（要更新請換 URL 或設 FORCE_REINSTALL=true）
@@ -500,7 +662,7 @@ else
                     LV=$(jget https://meta.quiltmc.org/v3/versions/loader | jq -r '([.[] | select(.version | test("-") | not)][0] // .[0]).version')
                 else LV=$LV_REQ; fi
                 ;;
-            forge | neoforge) LV=$("${LOADER_EFF}_resolve" "$MC" "$LV_REQ") || die "no $LOADER_EFF version for Minecraft $MC ($LV_REQ)" ;;
+            forge | neoforge | paper | purpur) LV=$("${LOADER_EFF}_resolve" "$MC" "$LV_REQ") || die "no $LOADER_EFF version for Minecraft $MC ($LV_REQ)" ;;
         esac
         log "resolved: mc=$MC loader=$LOADER_EFF loader_version=$LV"
         want_java=8
@@ -529,6 +691,8 @@ else
         clean_loader_files
         case "$LOADER_EFF" in
             vanilla) install_vanilla "$MC" ;;
+            paper) install_paper "$MC" "$LV" ;;
+            purpur) install_purpur "$MC" "$LV" ;;
             fabric) install_fabric "$MC" "$LV" ;;
             quilt) install_quilt "$MC" "$LV" "$(pick_java "$(( JAVA_MAJOR < 17 ? 17 : JAVA_MAJOR ))")" ;;
             forge) install_forge "$MC" "$LV" "$JAVA_MAJOR" ;;
@@ -546,6 +710,14 @@ fi
 [ -e "$DATA/server.properties" ] || cp "$DEFAULTS/server.properties" "$DATA/server.properties"
 [ -e "$DATA/user_jvm_args.txt" ] || cp "$DEFAULTS/user_jvm_args.txt" "$DATA/user_jvm_args.txt"
 printf '# https://aka.ms/MinecraftEULA\neula=true\n' >"$DATA/eula.txt"
+
+# server.properties：每次啟動都套用 PROP_*（只動有給的 key），再確保 RCON
+apply_prop_env
+if [ "${ENABLE_RCON,,}" = true ]; then
+    setup_rcon
+else
+    rm -f "$STATE/rcon.password"
+fi
 
 # ---------------------------------------------------------------- launch
 
@@ -575,7 +747,7 @@ fi
 
 LAUNCH=()
 case "$LOADER_EFF" in
-    vanilla) LAUNCH=(-jar server.jar) ;;
+    vanilla | paper | purpur) LAUNCH=(-jar server.jar) ;;
     fabric) LAUNCH=(-jar fabric-server-launch.jar) ;;
     quilt) LAUNCH=(-jar quilt-server-launch.jar) ;;
     forge | neoforge)

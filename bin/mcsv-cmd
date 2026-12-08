@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# mcsv-cmd：透過 RCON 對 server 下指令，不需要 attach console。
+# 純 bash（/dev/tcp + printf 組封包），不依賴額外工具。用法：mcsv-cmd say hello
+set -euo pipefail
+export LC_ALL=C # ${#var} 要算 byte 數，RCON 封包長度以 byte 為單位
+
+# 整個流程最多 15 秒，server 卡住時不會一直掛著
+if [ -z "${MCSV_CMD_INNER:-}" ]; then
+    MCSV_CMD_INNER=1 exec timeout 15 "${BASH_SOURCE[0]}" "$@"
+fi
+
+DATA=/data
+[ $# -gt 0 ] || { echo "usage: mcsv-cmd <minecraft command...>" >&2; exit 2; }
+pwfile=$DATA/.mcsv/rcon.password
+[ -r "$pwfile" ] || { echo "mcsv-cmd: RCON 未啟用（ENABLE_RCON=false，或 server 還沒啟動過）" >&2; exit 1; }
+IFS= read -r pw <"$pwfile" || true
+port=$(sed -n 's/^rcon\.port=//p' "$DATA/server.properties" 2>/dev/null | tail -n1)
+port=${port:-25575}
+
+le32() { # int -> printf 格式字串（little-endian 4 bytes）
+    printf '\\x%02x\\x%02x\\x%02x\\x%02x' $(($1 & 255)) $((($1 >> 8) & 255)) $((($1 >> 16) & 255)) $((($1 >> 24) & 255))
+}
+
+send() { # id type body
+    local body=$3
+    # 整包必須用單一 printf（= 單一 write）送出：server 一次 read 只讀一個 TCP segment，
+    # 拆成兩次 write 可能被當成殘缺封包而直接斷線
+    # shellcheck disable=SC2059
+    printf "$(le32 $((${#body} + 10)))$(le32 "$1")$(le32 "$2")%s\0\0" "$body" >&3
+}
+
+R_ID=0 R_TYPE=0 R_BODY=""
+recv() { # 讀一個封包到 R_ID / R_TYPE / R_BODY（超過 4096 byte 的回應會被拆成多包，一併讀完）
+    local b0 b1 b2 b3 len i0 i1 i2 i3 t0 chunk
+    R_BODY=""
+    while :; do
+        read -r b0 b1 b2 b3 < <(dd bs=4 count=1 iflag=fullblock <&3 2>/dev/null | od -An -v -tu1) || true
+        [ -n "${b3:-}" ] || { echo "mcsv-cmd: RCON 連線中斷" >&2; exit 1; }
+        len=$((b0 | b1 << 8 | b2 << 16 | b3 << 24))
+        [ "$len" -ge 10 ] || { echo "mcsv-cmd: RCON 回應格式錯誤" >&2; exit 1; }
+        read -r i0 i1 i2 i3 t0 _ < <(dd bs=8 count=1 iflag=fullblock <&3 2>/dev/null | od -An -v -tu1)
+        R_ID=$(((i0 | i1 << 8 | i2 << 16 | i3 << 24) & 0xffffffff))
+        R_TYPE=$t0
+        chunk=$(dd bs=$((len - 8)) count=1 iflag=fullblock <&3 2>/dev/null | head -c -2)
+        R_BODY+=$chunk
+        [ $((len - 10)) -ge 4096 ] || break
+    done
+}
+
+exec 3<>"/dev/tcp/127.0.0.1/$port" || { echo "mcsv-cmd: 連不上 RCON 127.0.0.1:$port（server 可能還在啟動）" >&2; exit 1; }
+
+send 1 3 "$pw"
+recv
+[ "$R_TYPE" = 2 ] || recv # 有些實作會先送一個空的 type 0 封包
+[ "$R_ID" = 1 ] || { echo "mcsv-cmd: RCON 密碼錯誤" >&2; exit 1; }
+
+send 2 2 "$*"
+recv
+# 去掉 §x 顏色碼
+printf '%s\n' "$R_BODY" | sed 's/\xc2\xa7.//g'
