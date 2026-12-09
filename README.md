@@ -8,13 +8,7 @@
 
 1. `cd` 進你的伺服器或模組包資料夾（就是有 `mods/`、`config/`、`world/` 的那個）。也可以是一個空的新資料夾。
 
-2. 查你的 uid 和 gid：
-
-   ```bash
-   id -u; id -g
-   ```
-
-3. 在這個資料夾建立 `compose.yaml`：
+2. 在這個資料夾建立 `compose.yaml`：
 
    ```yaml
    services:
@@ -33,11 +27,17 @@
          MC_VERSION: "1.21.4"
          LOADER: "vanilla"   # vanilla / forge / neoforge / fabric / quilt / paper / purpur
          MEMORY: "4G"
-         UID: "1000"         # 改成 id -u 的結果
-         GID: "1000"         # 改成 id -g 的結果
    ```
 
-4. 啟動並看 log：
+   > [!NOTE]
+   > 容器會自動用這個資料夾擁有者的 uid:gid 執行，不用設定。想強制指定就在 `environment:` 加上：
+   >
+   > ```yaml
+   > UID: "1000"
+   > GID: "1000"
+   > ```
+
+3. 啟動並看 log：
 
    ```bash
    docker compose up -d
@@ -64,9 +64,6 @@ environment:
 ls libraries/net/minecraftforge/forge/    # Forge，資料夾名像 1.20.1-47.4.29，- 後面那段就是版本
 ls libraries/net/neoforged/neoforge/      # NeoForge，資料夾名就是版本
 ```
-
-> [!WARNING]
-> `UID` / `GID` 一定要設成你自己的（`id -u` / `id -g` 的結果）。不設會用 `1000:1000`，第一次啟動會把整個資料夾 chown 成 1000，你自己的帳號之後可能改不動檔案。
 
 - 原本的 `mods/`、`config/`、`world/`、`server.properties` 不會被動，只會補裝 loader 本體，並多一個 `.mcsv/` 資料夾。
 - 舊的 `docker_run.sh`、`start_server.sh`、`Dockerfile` 用不到，可以刪。
@@ -121,7 +118,7 @@ docker compose up -d                # 改了 compose 之後用這個套用
 docker compose stop                 # 停止，會等 server 存完世界
 ```
 
-資料夾權限不用自己處理：容器以 root 啟動，把 `/data` 的擁有者改成 `UID:GID`（預設 `1000:1000`）後降權執行。要用別的身分就設環境變數，例如 `UID: "1001"`、`GID: "1001"`。已有檔案的資料夾只有第一次啟動會遞迴 chown，之後只修正 root 擁有的檔案，不會讓大世界每次啟動都變慢。如果 compose 自己設了 `user:`，這整段會跳過，資料夾就要自己準備好。
+資料夾權限不用自己處理：容器以 root 啟動，決定執行身分後降權。順序是：環境變數 `UID` / `GID`（非空）優先；沒設就沿用 `/data` 現有擁有者的 uid:gid（不會 chown 資料夾，只修正裡面 root 擁有的檔案）；資料夾是 root 擁有（例如 Docker 自動建立的、或 named volume）就用 `1000:1000` 並 chown。`UID` 和 `GID` 可以各自設定，只設一個時另一個照同樣規則判斷。啟動時會印一行 `running as uid:gid` 說明選了誰、為什麼。已有檔案的資料夾不會每次遞迴 chown，大世界不會讓啟動變慢。如果 compose 自己設了 `user:`，這整段會跳過，資料夾就要自己準備好。
 
 ## 為什麼不用 itzg
 
@@ -225,7 +222,7 @@ MODPACK: "packs/MyPack-server-1.0.zip"
 
 ### 搬現有的世界
 
-看上面的「怎麼用」一節：把 compose.yaml 放進現有伺服器資料夾就好，不用再把 volume 指到別的路徑。版本要跟它一致，`UID` / `GID` 要設成資料夾擁有者。
+看上面的「怎麼用」一節：把 compose.yaml 放進現有伺服器資料夾就好，不用再把 volume 指到別的路徑。版本要跟它一致。`UID` / `GID` 不用設，容器會自動沿用資料夾擁有者。
 
 ### 升級版本
 
@@ -305,7 +302,7 @@ docker compose ps
 
 | 變數 | 預設 | 說明 |
 | --- | --- | --- |
-| `UID` / `GID` | `1000` / `1000` | `/data` 的擁有者與 server 的執行身分（容器以 root 啟動才有效） |
+| `UID` / `GID` | 空（自動） | server 的執行身分。留空 = 沿用 `/data` 擁有者；擁有者是 root 時用 `1000`。可各自設定（容器以 root 啟動才有效） |
 | `ENABLE_RCON` | `true` | 自動開 RCON 給 `mcsv-cmd` 用 |
 | `JVM_OPTS` | 空 | 額外 JVM 參數 |
 | `JAVA_VERSION` | 空 | 強制指定 Java 大版本 |
@@ -318,7 +315,7 @@ docker compose ps
 
 ```mermaid
 flowchart TD
-    A["root 啟動：chown /data，降權成 UID:GID"] --> B["讀環境變數，檢查 EULA"]
+    A["root 啟動：決定 UID:GID（env / 資料夾擁有者 / 1000），降權"] --> B["讀環境變數，檢查 EULA"]
     B --> C["解析 MC_VERSION / LOADER / LOADER_VERSION"]
     C --> D["挑 Java 大版本"]
     D --> E{"install.json 標記有變？"}
@@ -447,7 +444,7 @@ mcsv.bat logs
 | 下指令 | `./mcsv.sh cmd list` | `mcsv.bat cmd list` | `docker compose exec mc mcsv-cmd list` |
 | 狀態與 health | `./mcsv.sh status` | `mcsv.bat status` | `docker compose ps` |
 
-`.env` 裡可以寫 `.env.example` 列的所有變數，以及 `PROP_*`（`compose.yaml` 會把 `.env` 整個傳進容器）。`mcsv.sh` 會自動帶入目前使用者的 `UID` / `GID`。
+`.env` 裡可以寫 `.env.example` 列的所有變數，以及 `PROP_*`（`compose.yaml` 會把 `.env` 整個傳進容器）。
 
 ## Special Thanks
 

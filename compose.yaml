@@ -34,8 +34,8 @@ services:
       # CUSTOM_LAUNCH: "" # 自訂啟動指令
       # FORCE_REINSTALL: "false" # true = 忽略安裝標記重裝一次
       # ENABLE_RCON: "true" # false = 不管 RCON（mcsv-cmd 就不能用）
-      UID: "${UID:-1000}" # /data 的擁有者與 server 的執行身分（預設 1000:1000）
-      GID: "${GID:-1000}"
+      # UID: "1000" # 不設 = 自動沿用資料夾擁有者（資料夾是 root 擁有時用 1000:1000）
+      # GID: "1000"
       # server.properties：PROP_ 開頭，規則見 README
       # PROP_MOTD: "我的伺服器"
       # PROP_DIFFICULTY: "hard"

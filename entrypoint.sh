@@ -12,18 +12,31 @@ UA="mcsv-launcher (docker)"
 log() { echo "[mcsv] $*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
-# 以 root 啟動時：建立並修正 /data 的擁有者，再降權成 UID:GID（預設 1000:1000）重新執行自己。
+# 以 root 啟動時：決定執行身分 UID:GID、修正 /data 的擁有者，再降權重新執行自己。
+# 身分的優先順序：環境變數 UID / GID（非空）> /data 現有擁有者（非 root 時）> 1000:1000。UID、GID 各自判斷。
 # 用 exec 取代 shell，最後的 java 就是 PID 1，SIGTERM 能直接送到 JVM。
 # compose 有設 user: 的話一開始就不是 root，這段整個跳過。
 if [ "$(id -u)" = 0 ]; then
-    RUN_UID=$(printenv UID || true)
-    RUN_UID=${RUN_UID:-1000}
-    RUN_GID=${GID:-1000}
-    [[ $RUN_UID =~ ^[0-9]+$ && $RUN_GID =~ ^[0-9]+$ ]] || die "UID / GID must be numbers (got UID=$RUN_UID GID=$RUN_GID)"
+    mkdir -p "$DATA"
+    ENV_UID=$(printenv UID || true)
+    ENV_GID=$(printenv GID || true)
+    [[ -z $ENV_UID || $ENV_UID =~ ^[0-9]+$ ]] && [[ -z $ENV_GID || $ENV_GID =~ ^[0-9]+$ ]] || die "UID / GID must be numbers (got UID=$ENV_UID GID=$ENV_GID)"
+    OWNER_UID=$(stat -c %u "$DATA")
+    OWNER_GID=$(stat -c %g "$DATA")
+    if [ "$OWNER_UID" != 0 ]; then
+        AUTO_UID=$OWNER_UID AUTO_GID=$OWNER_GID AUTO_SRC="data dir owner"
+    else
+        AUTO_UID=1000 AUTO_GID=1000 AUTO_SRC="default"
+    fi
+    RUN_UID=${ENV_UID:-$AUTO_UID}
+    RUN_GID=${ENV_GID:-$AUTO_GID}
+    SRC_UID=${ENV_UID:+env}; SRC_UID=${SRC_UID:-$AUTO_SRC}
+    SRC_GID=${ENV_GID:+env}; SRC_GID=${SRC_GID:-$AUTO_SRC}
+    log "running as $RUN_UID:$RUN_GID (uid from $SRC_UID, gid from $SRC_GID)"
     if [ "$RUN_UID" != 0 ]; then
-        mkdir -p "$DATA"
-        # 目錄擁有者不對、或第一次啟動（沒有 .mcsv）才遞迴 chown；平常只修正 root 擁有的檔案，大世界不會每次都慢
-        if [ "$(stat -c %u:%g "$DATA")" != "$RUN_UID:$RUN_GID" ] || [ ! -d "$DATA/.mcsv" ]; then
+        # 目錄擁有者不對才遞迴 chown（沿用資料夾擁有者時一律不動資料夾）；
+        # 第一次啟動（沒有 .mcsv）且不是沿用擁有者時也 chown。平常只修正 root 擁有的檔案，大世界不會每次都慢
+        if [ "$(stat -c %u:%g "$DATA")" != "$RUN_UID:$RUN_GID" ] || { [ ! -d "$DATA/.mcsv" ] && [ "$SRC_UID$SRC_GID" != "data dir ownerdata dir owner" ]; }; then
             chown -R "$RUN_UID:$RUN_GID" "$DATA"
         else
             find "$DATA" -xdev -uid 0 -exec chown -h "$RUN_UID:$RUN_GID" {} +
@@ -32,7 +45,7 @@ if [ "$(id -u)" = 0 ]; then
     fi
 fi
 
-[ -w "$DATA" ] || die "$DATA is not writable by uid $(id -u). chown the host data dir to that uid:gid, or run the container as root (no user:) and set UID/GID."
+[ -w "$DATA" ] || die "$DATA is not writable by uid $(id -u). chown the host data dir to that uid:gid, or run the container as root (no user:) and let it auto-detect / set UID/GID."
 export HOME=$STATE/home
 mkdir -p "$STATE" "$HOME" "$STATE/cache"
 cd "$DATA"

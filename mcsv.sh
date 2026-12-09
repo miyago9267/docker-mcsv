@@ -3,11 +3,6 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")"
 
-# 讓 server 以目前使用者身分執行（entrypoint 會把 /data chown 成這個 uid:gid 再降權）
-# bash 的 UID 是唯讀變數，只能 export；GID 要自己取
-GID=$(id -g)
-export UID GID
-
 if [ ! -f .env ]; then
     cp .env.example .env
     echo "已建立 .env（從 .env.example 複製），請先編輯後再執行：EULA、MC_VERSION、LOADER ..." >&2
