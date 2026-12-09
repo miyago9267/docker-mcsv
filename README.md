@@ -2,7 +2,84 @@
 
 一個用 Docker Compose 跑 Minecraft server 的小型啟動器，比 itzg/minecraft-server 輕，設定少，邏輯看得完。
 
-## 最快上手：一個 compose.yaml
+## 怎麼用：在伺服器資料夾放一個 compose.yaml
+
+以前要把整個 repo 複製進模組包資料夾，現在只要放一個 compose.yaml。
+
+1. `cd` 進你的伺服器或模組包資料夾（就是有 `mods/`、`config/`、`world/` 的那個）。也可以是一個空的新資料夾。
+
+2. 查你的 uid 和 gid：
+
+   ```bash
+   id -u; id -g
+   ```
+
+3. 在這個資料夾建立 `compose.yaml`：
+
+   ```yaml
+   services:
+     mc:
+       image: ghcr.io/miyago9267/docker-mcsv:latest
+       restart: unless-stopped
+       stdin_open: true
+       tty: true
+       stop_grace_period: 120s
+       ports:
+         - "25565:25565"
+       volumes:
+         - ./:/data          # 這個資料夾本身就是伺服器
+       environment:
+         EULA: "true"        # 同意 https://aka.ms/MinecraftEULA
+         MC_VERSION: "1.21.4"
+         LOADER: "vanilla"   # vanilla / forge / neoforge / fabric / quilt / paper / purpur
+         MEMORY: "4G"
+         UID: "1000"         # 改成 id -u 的結果
+         GID: "1000"         # 改成 id -g 的結果
+   ```
+
+4. 啟動並看 log：
+
+   ```bash
+   docker compose up -d
+   docker compose logs -f
+   ```
+
+   看到 `Done (` 就代表開好了，用 `主機IP:25565` 連線。
+
+### 模組包資料夾（Forge / NeoForge）
+
+只要改 `environment:` 的這幾行，其他照上面：
+
+```yaml
+environment:
+  EULA: "true"
+  MC_VERSION: "1.20.1"
+  LOADER: "forge"
+  LOADER_VERSION: "47.4.29"
+```
+
+`LOADER_VERSION` 怎麼找：模組包資料夾要先跑過一次（底下有 `libraries/`），然後看這個目錄下的資料夾名稱：
+
+```bash
+ls libraries/net/minecraftforge/forge/    # Forge，資料夾名像 1.20.1-47.4.29，- 後面那段就是版本
+ls libraries/net/neoforged/neoforge/      # NeoForge，資料夾名就是版本
+```
+
+> [!WARNING]
+> `UID` / `GID` 一定要設成你自己的（`id -u` / `id -g` 的結果）。不設會用 `1000:1000`，第一次啟動會把整個資料夾 chown 成 1000，你自己的帳號之後可能改不動檔案。
+
+- 原本的 `mods/`、`config/`、`world/`、`server.properties` 不會被動，只會補裝 loader 本體，並多一個 `.mcsv/` 資料夾。
+- 舊的 `docker_run.sh`、`start_server.sh`、`Dockerfile` 用不到，可以刪。
+- 日常指令：
+
+  ```bash
+  docker compose logs -f                  # 看 log
+  docker compose exec mc mcsv-cmd list    # 下 Minecraft 指令，不用 attach
+  docker compose attach mc                # 接上 console，離開按 Ctrl-P 再 Ctrl-Q，不要按 Ctrl-C
+  docker compose down                     # 停止並移除容器，資料保留
+  ```
+
+## 開一台全新的伺服器
 
 不用 clone、不用 `.env`、不用任何腳本。新建一個資料夾，放進這個 `compose.yaml`：
 
@@ -34,18 +111,14 @@ docker compose up -d
 
 > image 是 GitHub Actions 發佈的（`.github/workflows/publish.yml`）。這個 repo 的 workflow 在 GitHub 上跑過一次之後，`ghcr.io/miyago9267/docker-mcsv` 才會出現；還沒跑之前，請 clone 專案用 `docker compose build` 自己 build（見下方「自己 build」）。
 
-日常指令都是普通的 `docker compose`：
+日常指令的其他部分（`logs`、`exec`、`attach`、`down`）見上面「怎麼用」一節：
 
 ```bash
-docker compose logs -f              # 看 log
-docker compose exec mc mcsv-cmd list   # 下 Minecraft 指令（不用 attach）
 docker compose exec mc mcsv-cmd say hello
-docker compose attach mc            # 接上 console，離開按 Ctrl-P 再 Ctrl-Q，不要按 Ctrl-C
 docker compose ps                   # 狀態，STATUS 會顯示 (healthy)
 docker compose restart              # 重啟（不重讀 compose 的改動）
 docker compose up -d                # 改了 compose 之後用這個套用
 docker compose stop                 # 停止，會等 server 存完世界
-docker compose down                 # 停止並移除容器，資料保留
 ```
 
 資料夾權限不用自己處理：容器以 root 啟動，把 `/data` 的擁有者改成 `UID:GID`（預設 `1000:1000`）後降權執行。要用別的身分就設環境變數，例如 `UID: "1001"`、`GID: "1001"`。已有檔案的資料夾只有第一次啟動會遞迴 chown，之後只修正 root 擁有的檔案，不會讓大世界每次啟動都變慢。如果 compose 自己設了 `user:`，這整段會跳過，資料夾就要自己準備好。
@@ -152,18 +225,7 @@ MODPACK: "packs/MyPack-server-1.0.zip"
 
 ### 搬現有的世界
 
-把 volume 指到現有伺服器資料夾，版本要跟它一致，`UID` / `GID` 設成那個資料夾的擁有者（或讓它被 chown 成預設的 1000:1000）：
-
-```yaml
-volumes:
-  - /path/to/existing/server:/data
-environment:
-  EULA: "true"
-  MC_VERSION: "1.21.4"
-  LOADER: "vanilla"
-```
-
-第一次啟動會把資料夾 chown 成 `UID:GID`，所以先確定這是你要的。
+看上面的「怎麼用」一節：把 compose.yaml 放進現有伺服器資料夾就好，不用再把 volume 指到別的路徑。版本要跟它一致，`UID` / `GID` 要設成資料夾擁有者。
 
 ### 升級版本
 
