@@ -419,6 +419,8 @@ detect_cf_pack() { # root：從 manifest.json / variables.txt / 檔名猜 MC 與
 
 # 取得 pack 檔、判斷類型、解壓到 staging，並設定 PACK_*。URL 的 pack 只在需要安裝時才下載
 prepare_pack() {
+    # 上次失敗殘留的 stage 可能有唯讀目錄，先補寫入權限才刪得掉
+    [ ! -e "$STAGE" ] || chmod -R u+rwX "$STAGE"
     rm -rf "$STAGE"
     mkdir -p "$STAGE/x"
     case "$MODPACK" in
@@ -431,6 +433,8 @@ prepare_pack() {
     esac
     unzip -q -o "$PACK_FILE" -d "$STAGE/x" || die "cannot unzip modpack"
     find "$STAGE/x" -type l -delete
+    # Windows 打的 zip 可能帶唯讀目錄，補上 owner 寫入權限，避免 rm -rf 失敗與 cp -a 帶進 /data
+    chmod -R u+rwX "$STAGE/x"
     PACK_ROOT=$STAGE/x
     if [ -f "$PACK_ROOT/modrinth.index.json" ]; then
         PACK_KIND=mrpack
